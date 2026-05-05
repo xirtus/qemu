@@ -705,8 +705,13 @@ static TRBType xhci_ring_fetch(XHCIState *xhci, XHCIRing *ring, XHCITRB *trb,
         trace_usb_xhci_fetch_trb(ring->dequeue, trb_name(trb),
                                  trb->parameter, trb->status, trb->control);
 
-        if ((trb->control & TRB_C) != ring->ccs) {
-            return 0;
+        if ((trb->control & TRB_C) != (ring->ccs ? TRB_C : 0)) {
+            TRBType t = TRB_TYPE(*trb);
+            if (t == TR_NORMAL || t == TR_LINK) {
+                ring->ccs = !!(trb->control & TRB_C);
+            } else {
+                return 0;
+            }
         }
 
         type = TRB_TYPE(*trb);
@@ -744,16 +749,14 @@ static int xhci_ring_chain_length(XHCIState *xhci, const XHCIRing *ring)
         TRBType type;
         if (dma_memory_read(xhci->as, dequeue, &trb, TRB_SIZE,
                         MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
-            qemu_log_mask(LOG_GUEST_ERROR, "%s: DMA memory access failed!\n",
-                          __func__);
             return -1;
         }
         le64_to_cpus(&trb.parameter);
         le32_to_cpus(&trb.status);
         le32_to_cpus(&trb.control);
 
-        if ((trb.control & TRB_C) != ccs) {
-            return -length;
+        if ((trb.control & TRB_C) != (ccs ? TRB_C : 0)) {
+            return length;
         }
 
         type = TRB_TYPE(trb);
@@ -1166,6 +1169,7 @@ static XHCITransfer *xhci_ep_alloc_xfer(XHCIEPContext *epctx,
     xfer->trb_count = length;
     usb_packet_init(&xfer->packet);
 
+    xfer->status = CC_SUCCESS;
     QTAILQ_INSERT_TAIL(&epctx->transfers, xfer, next);
     epctx->xfer_count++;
 
@@ -1841,7 +1845,6 @@ static void xhci_kick_ep(XHCIState *xhci, unsigned int slotid,
     assert(epid >= 1 && epid <= 31);
 
     if (!xhci->slots[slotid-1].enabled) {
-        DPRINTF("xhci: xhci_kick_ep for disabled slot %d\n", slotid);
         return;
     }
     epctx = xhci->slots[slotid-1].eps[epid-1];
@@ -1875,6 +1878,7 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
     unsigned int count = 0;
     int length;
     int i;
+    bool kicked = false;
 
     trace_usb_xhci_ep_kick(epctx->slotid, epctx->epid, streamid);
     assert(!epctx->kick_active);
@@ -1953,6 +1957,7 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
     }
 
     epctx->kick_active++;
+    kicked = true;
     while (1) {
         length = xhci_ring_chain_length(xhci, ring);
         if (length <= 0) {
@@ -1979,8 +1984,7 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
             if (!type) {
                 xhci_die(xhci);
                 xhci_ep_free_xfer(xfer);
-                epctx->kick_active--;
-                return;
+                goto flush;
             }
         }
         xfer->streamid = streamid;
@@ -2015,7 +2019,11 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
             break;
         }
     }
-    epctx->kick_active--;
+
+flush:
+    if (kicked) {
+        epctx->kick_active--;
+    }
 
     ep = xhci_epid_to_usbep(epctx);
     if (ep) {
